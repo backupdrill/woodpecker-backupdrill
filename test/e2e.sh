@@ -5,14 +5,19 @@
 #      grants to anon, authenticated and service_role, and the dump restores
 #      onto a server of the same version (pg_restore runs from the image, as a
 #      user would);
-#   2. the auth setting: on fails the step when the Auth users can't be backed
-#      up, off leaves them out, and a BACKUPDRILL_AUTH set outside the settings
-#      changes nothing;
+#   2. Auth users: a database with Supabase-shaped auth tables gets an
+#      auth.dump with both tables and without the pending reset token; auth: off
+#      leaves it out; auth: on fails the step with 3 when there are no Auth
+#      tables but still writes the database snapshot; a BACKUPDRILL_AUTH set
+#      outside the settings changes nothing;
 #   3. a wrong password fails the step without printing the password, and the
 #      ping_url gets its start and fail pings;
 #   4. when the server version is unknown, the CLI dumps nothing even though
 #      the database is reachable (the plugin never guesses a pg_dump);
-#   5. a missing setting is refused with its name.
+#   5. a missing setting, a schema name pg_dump would read differently from the
+#      CLI, and auth: on together with auth in schemas are refused;
+#   6. a server older than PostgreSQL 11 gets nothing dumped and a message that
+#      says why.
 # Everything runs on a Docker network with no route out, so a run that tried to
 # download something would fail. Needs Docker. Removes the containers and the
 # network it creates; the image under test is left alone.
@@ -23,6 +28,7 @@ set -eu
 
 image=${IMAGE:-woodpecker-backupdrill:test}
 postgres_versions=${POSTGRES_VERSIONS:-15 16 17 18}
+old_postgres_version=${OLD_POSTGRES_VERSION:-10}
 # MinIO no longer publishes images on Docker Hub; Chainguard builds it from source.
 minio_image=${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
 mc_image=${MC_IMAGE:-cgr.dev/chainguard/minio-client:latest}
@@ -111,7 +117,7 @@ check_manifest() {
 # Arguments are extra docker run options.
 run_plugin() {
   docker run --rm --network "$network" "$@" \
-    -e PLUGIN_DATABASE_URL -e PLUGIN_PROJECT_NAME -e PLUGIN_AUTH -e PLUGIN_S3_ENDPOINT -e PLUGIN_S3_REGION \
+    -e PLUGIN_DATABASE_URL -e PLUGIN_PROJECT_NAME -e PLUGIN_SCHEMAS -e PLUGIN_AUTH -e PLUGIN_S3_ENDPOINT -e PLUGIN_S3_REGION \
     -e PLUGIN_S3_BUCKET -e PLUGIN_S3_ACCESS_KEY_ID -e PLUGIN_S3_SECRET_ACCESS_KEY "$image"
 }
 
@@ -178,8 +184,62 @@ for version in $postgres_versions; do
   echo "ok: PostgreSQL $version backed up with pg_dump $expected_major, grants recorded, restored with all 250 rows"
 done
 
-echo "== 2. auth setting"
-# The server has no auth schema, so the Auth users can't be backed up.
+echo "== 2. Auth users and the auth setting"
+# The two Auth tables as a new Supabase project has them, trimmed to the
+# columns the CLI reads, with two users. One has a pending password reset,
+# which must not reach the bucket.
+psql_in -c "create database withauth"
+psql_in -d withauth -c "
+  create schema auth;
+  create table auth.users (
+    instance_id uuid, id uuid primary key, email text, encrypted_password text,
+    is_anonymous boolean not null default false, is_sso_user boolean not null default false,
+    raw_user_meta_data jsonb, raw_app_meta_data jsonb, created_at timestamptz, updated_at timestamptz,
+    confirmation_token varchar(255) default '', recovery_token varchar(255) default '',
+    email_change_token_new varchar(255) default '', email_change_token_current varchar(255) default '',
+    phone_change_token varchar(255) default '', reauthentication_token varchar(255) default '',
+    email_change varchar(255) default '', phone_change text default '', email_change_confirm_status smallint default 0,
+    confirmation_sent_at timestamptz, recovery_sent_at timestamptz, email_change_sent_at timestamptz,
+    phone_change_sent_at timestamptz, reauthentication_sent_at timestamptz);
+  create table auth.identities (
+    id uuid primary key default gen_random_uuid(),
+    user_id uuid not null references auth.users (id) on delete cascade,
+    provider text not null, provider_id text not null, identity_data jsonb);
+  alter table auth.users enable row level security;
+  alter table auth.identities enable row level security;
+  insert into auth.users (id, email, encrypted_password, recovery_token, recovery_sent_at) values
+    ('11111111-1111-1111-1111-111111111111', 'reset@example.test', 'not-a-real-hash', 'pending-reset-token', now()),
+    ('22222222-2222-2222-2222-222222222222', 'oauth@example.test', null, '', null);
+  insert into auth.identities (user_id, provider, provider_id) values
+    ('11111111-1111-1111-1111-111111111111', 'email', '11111111-1111-1111-1111-111111111111'),
+    ('22222222-2222-2222-2222-222222222222', 'github', '2000002');
+  create table public.notes (id int primary key);"
+withauth_url="postgresql://postgres:$postgres_password@$postgres:5432/withauth"
+
+(export PLUGIN_DATABASE_URL="$withauth_url" PLUGIN_PROJECT_NAME=auth-default; run_plugin) \
+  >"$log_dir/auth-default.log" 2>&1 || fail "backup with Auth users failed: $(cat "$log_dir/auth-default.log")"
+fetch_manifest auth-default | check_manifest '
+  if (m.auth?.status !== "included") return "auth: " + JSON.stringify(m.auth);
+  if (m.auth.rows?.users !== 2 || m.auth.rows?.identities !== 2) return "auth rows: " + JSON.stringify(m.auth.rows);
+' || fail "the Auth users should be in the snapshot"
+auth_key=$(mc ls --recursive e2e/backups/backupdrill/auth-default/ | sed -n 's/.* \([^ ]*\/auth\.dump\)$/\1/p')
+[ -n "$auth_key" ] || fail "auth.dump missing from the bucket"
+mc cat "e2e/backups/backupdrill/auth-default/$auth_key" |
+  docker run -i --rm --network none --entrypoint "/usr/libexec/postgresql$expected_major/pg_restore" "$image" \
+    --data-only --file=- >"$log_dir/auth.sql" || fail "auth.dump doesn't read back"
+grep -q "reset@example.test" "$log_dir/auth.sql" || fail "auth.dump has no users"
+if grep -q "pending-reset-token" "$log_dir/auth.sql"; then fail "a pending reset token was uploaded"; fi
+
+(export PLUGIN_DATABASE_URL="$withauth_url" PLUGIN_PROJECT_NAME=auth-off PLUGIN_AUTH=off; run_plugin) \
+  >"$log_dir/auth-off.log" 2>&1 || fail "auth: off failed: $(cat "$log_dir/auth-off.log")"
+fetch_manifest auth-off | check_manifest '
+  if ("auth" in m) return "auth: off still wrote an auth section";
+' || fail "auth: off should leave the Auth users out"
+if mc ls --recursive e2e/backups/backupdrill/auth-off/ | grep -q "/auth\.dump\$"; then
+  fail "auth: off still uploaded auth.dump"
+fi
+
+# The default database has no auth schema, so the Auth users can't be backed up.
 status=0
 (export PLUGIN_PROJECT_NAME=auth-on PLUGIN_AUTH=on; run_plugin) >"$log_dir/auth-on.log" 2>&1 || status=$?
 cat "$log_dir/auth-on.log"
@@ -189,17 +249,11 @@ fetch_manifest auth-on | check_manifest '
   if (m.auth?.status !== "failed") return "auth: " + JSON.stringify(m.auth);
 ' || fail "auth: on should leave a database snapshot that says why Auth is missing"
 
-(export PLUGIN_PROJECT_NAME=auth-off PLUGIN_AUTH=off; run_plugin) >"$log_dir/auth-off.log" 2>&1 ||
-  fail "auth: off failed: $(cat "$log_dir/auth-off.log")"
-fetch_manifest auth-off | check_manifest '
-  if ("auth" in m) return "auth: off still wrote an auth section";
-' || fail "auth: off should leave the Auth users out"
-
 # Only the step's settings count: BACKUPDRILL_AUTH=on from the environment
 # would fail this backup if it reached the CLI.
 (export PLUGIN_PROJECT_NAME=auth-env; run_plugin -e BACKUPDRILL_AUTH=on) >"$log_dir/auth-env.log" 2>&1 ||
   fail "BACKUPDRILL_AUTH from outside the settings reached the CLI: $(cat "$log_dir/auth-env.log")"
-echo "ok: auth on fails with 3 and keeps the database snapshot, off leaves Auth out, outside variables ignored"
+echo "ok: Auth users backed up without the pending token, off leaves them out, on fails with 3 and keeps the database snapshot, outside variables ignored"
 
 echo "== 3. wrong password, with ping_url"
 # A stand-in for Healthchecks that logs each request it gets.
@@ -246,12 +300,42 @@ if [ -n "$(mc ls --recursive e2e/backups/backupdrill/unknown-version/ 2>/dev/nul
 fi
 echo "ok: nothing dumped without a picked pg_dump"
 
-echo "== 5. missing setting"
-# A subshell, so the emptied setting doesn't outlive the check.
+echo "== 5. settings refused"
+# Subshells, so the changed settings don't outlive the checks.
 (export PLUGIN_DATABASE_URL=; run_plugin) >"$log_dir/missing.log" 2>&1 &&
   fail "a missing database_url should fail"
 grep -q "database_url setting is required" "$log_dir/missing.log" ||
   fail "unclear message: $(cat "$log_dir/missing.log")"
-echo "ok: missing database_url refused"
+
+# pg_dump would dump public for PUBLIC, while the manifest would list no tables.
+(export PLUGIN_PROJECT_NAME=upper PLUGIN_SCHEMAS=PUBLIC; run_plugin) >"$log_dir/upper.log" 2>&1 &&
+  fail "an upper-case schema name should be refused"
+grep -q 'not "PUBLIC"' "$log_dir/upper.log" || fail "unclear message: $(cat "$log_dir/upper.log")"
+(export PLUGIN_PROJECT_NAME=wildcard PLUGIN_SCHEMAS='public, *'; run_plugin) >"$log_dir/wildcard.log" 2>&1 &&
+  fail "a schema pattern should be refused"
+grep -q 'not "\*"' "$log_dir/wildcard.log" || fail "unclear message: $(cat "$log_dir/wildcard.log")"
+
+(export PLUGIN_PROJECT_NAME=auth-in-schemas PLUGIN_SCHEMAS='public, auth' PLUGIN_AUTH=on; run_plugin) \
+  >"$log_dir/auth-schemas.log" 2>&1 && fail "auth: on with auth in schemas should be refused"
+grep -q "remove auth from schemas" "$log_dir/auth-schemas.log" ||
+  fail "unclear message: $(cat "$log_dir/auth-schemas.log")"
+for project in upper wildcard auth-in-schemas; do
+  if [ -n "$(mc ls --recursive "e2e/backups/backupdrill/$project/" 2>/dev/null)" ]; then
+    fail "something was written to the bucket for $project"
+  fi
+done
+echo "ok: missing database_url, PUBLIC, a * pattern, and auth: on with auth in schemas refused"
+
+echo "== 6. PostgreSQL $old_postgres_version"
+start_postgres "$old_postgres_version"
+status=0
+(export PLUGIN_PROJECT_NAME=old-server; run_plugin) >"$log_dir/old.log" 2>&1 || status=$?
+cat "$log_dir/old.log"
+[ "$status" -ne 0 ] || fail "PostgreSQL $old_postgres_version should be refused"
+grep -q "is older than 11, which this plugin needs" "$log_dir/old.log" || fail "unclear message"
+if [ -n "$(mc ls --recursive e2e/backups/backupdrill/old-server/ 2>/dev/null)" ]; then
+  fail "something was written to the bucket"
+fi
+echo "ok: PostgreSQL $old_postgres_version refused before anything was dumped"
 
 echo "PASS"
