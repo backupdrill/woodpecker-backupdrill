@@ -9,7 +9,7 @@ containerImageUrl: https://github.com/backupdrill/woodpecker-backupdrill/pkgs/co
 url: https://github.com/backupdrill/woodpecker-backupdrill
 ---
 
-Dumps a Postgres database with `pg_dump` and uploads it to a bucket you own: AWS S3, Cloudflare R2, Backblaze B2, MinIO or anything else that speaks the S3 API. Next to the dump it writes a `manifest.json` (tables, estimated row counts, sizes, SHA-256 checksums) and a `RECOVERY.md` with restore steps. For Supabase projects it can copy Storage files too.
+Dumps a Postgres database with `pg_dump` and uploads it to a bucket you own: AWS S3, Cloudflare R2, Backblaze B2, MinIO or anything else that speaks the S3 API. Next to the dump it writes a `manifest.json` (tables, estimated row counts, what `anon`, `authenticated` and `service_role` were granted, sizes, SHA-256 checksums) and a `RECOVERY.md` with restore steps. For Supabase projects it also backs up the Auth users into a separate `auth.dump`, and it can copy Storage files too.
 
 The step runs [the backupdrill CLI](https://backupdrill.com/docs/cli), an open-source Supabase backup tool. The dump goes from your database through the Woodpecker agent straight to your bucket.
 
@@ -63,6 +63,7 @@ To back up on a schedule instead, create a cron job in the repository settings a
 | `s3_force_path_style` | `true` when `s3_endpoint` is set | Path-style addressing (`true` or `false`). |
 | `project_name` | `supabase` | Name used in the object keys and the manifest. |
 | `schemas` | `public` | Schemas to dump, as a list or comma-separated. |
+| `auth` | on when possible | Supabase Auth users (`auth.users` and `auth.identities`) go into `auth.dump` whenever the database role can read them; when they can't be backed up, the step logs why and still passes. `off` leaves them out. `on` fails the step with exit code 3 when they can't be backed up, after the database backup has been written. If `schemas` includes `auth`, the Auth tables are in the main dump as they are, pending password-reset and confirmation tokens included, and there's no `auth.dump`. |
 | `supabase_storage_endpoint`, `supabase_storage_region`, `supabase_storage_access_key_id`, `supabase_storage_secret_access_key` | none | Set all four to copy Supabase Storage files as well. Create the keys under **Storage > Settings > S3 Access Keys** and pass them with `from_secret`. |
 | `supabase_storage_buckets` | all buckets | Storage buckets to copy, as a list or comma-separated. |
 | `ping_url` | none | A [Healthchecks.io](https://healthchecks.io) ping URL. The CLI pings it when the backup starts, succeeds or fails. |
@@ -74,6 +75,7 @@ A backup ends up here:
 ```text
 <s3_prefix>/<project_name>/<timestamp>/
   dump.pgcustom            pg_dump custom format
+  auth.dump                Auth users, when they could be backed up
   storage/<bucket>/<key>   only with the Storage settings
   RECOVERY.md
   manifest.json            written last, so a snapshot without it is incomplete
@@ -102,21 +104,25 @@ steps:
         from_secret: backup_secret_access_key
       BACKUPDRILL_PG_DUMP: /path/to/pg_dump
     commands:
-      - npx --yes backupdrill@2.7.1 backup
+      - npx --yes backupdrill@2.11.2 backup
 ```
 
 ## Which CLI version runs
 
-The image has Node.js 24, pg_dump 16 to 18 and backupdrill 2.7.1. The CLI and all of its dependencies are installed from a lockfile when the image is built, so nothing is downloaded during a run. The agent only needs to reach your database, your bucket and, if you set `ping_url`, Healthchecks.
+The image has Node.js 24, pg_dump 16 to 18 and backupdrill 2.11.2. The CLI and all of its dependencies are installed from a lockfile when the image is built, so nothing is downloaded during a run. The agent only needs to reach your database, your bucket and, if you set `ping_url`, Healthchecks.
 
-The CLI doesn't call any BackupDrill server, and a new CLI release doesn't change an image you already use. A rebuild with a newer CLI gets a new version tag: `:1` moves to it, `:1.0.0` stays on this build. For a different CLI version right away, run it in your own step with `npx backupdrill@<version> backup`.
+The CLI doesn't call any BackupDrill server, and a new CLI release doesn't change an image you already use. A rebuild with a newer CLI gets a new version tag: `:1` moves to it, `:1.1.0` stays on this build. For a different CLI version right away, run it in your own step with `npx backupdrill@<version> backup`.
+
+`:1.0.0` ran backupdrill 2.7.1, which recorded no grants and left the Auth users out. Restoring one of its snapshots, the CLI gives `anon`, `authenticated` and `service_role` Supabase's old default access to every table, sequence and function in `public`, so revoke it on whatever you had kept private, and copy the Auth users into the new project yourself.
 
 ## Secrets
 
 The entrypoint doesn't echo any setting. The CLI logs the bucket and key path it writes to, but not the connection string or the keys, and it hands the database password to pg_dump through the environment rather than the command line. Woodpecker also masks secret values in the log.
 
+With the Auth users in the backup, the bucket holds your users' emails and password hashes. Pending password-reset and confirmation tokens are cleared before `auth.dump` is uploaded. Keep the bucket as private as the database, or set `auth: off`.
+
 Anyone who can edit the pipeline file can change the other settings as well, for example point `s3_endpoint` at a server they control and receive the dump. Restricting the secrets to this image with the plugins filter doesn't prevent that. Only make the secrets available to branches and events you trust, and keep them away from pull requests (Woodpecker withholds secrets from pull request events by default).
 
 ## Restoring
 
-The plugin only takes backups. To restore one, or to check that it restores at all, use the CLI from your own machine: `backupdrill drill` restores the latest snapshot into a throwaway Postgres in Docker and checks it against the manifest, and `backupdrill restore` puts a snapshot into a new Supabase project. Each snapshot's `RECOVERY.md` also has the plain `pg_restore` commands.
+The plugin only takes backups. To restore one, or to check that it restores at all, use the CLI from your own machine: `backupdrill drill` restores the latest snapshot into a throwaway Postgres in Docker and checks it against the manifest, and `backupdrill restore` puts a snapshot into a new Supabase project, with its Auth users, and gives `anon`, `authenticated` and `service_role` the access the manifest recorded. Each snapshot's `RECOVERY.md` also has the plain `pg_restore` commands.

@@ -1,6 +1,6 @@
 # Supabase backup plugin for Woodpecker CI
 
-A [Woodpecker CI](https://woodpecker-ci.org) plugin that dumps a Supabase or Postgres database with `pg_dump` and uploads it to your own S3, R2, B2 or MinIO bucket, together with a checksummed `manifest.json` and a `RECOVERY.md`. The usual place for it is right before the step that runs your migrations.
+A [Woodpecker CI](https://woodpecker-ci.org) plugin that dumps a Supabase or Postgres database with `pg_dump` and uploads it to your own S3, R2, B2 or MinIO bucket, together with a checksummed `manifest.json` and a `RECOVERY.md`. For Supabase it also backs up the Auth users into a separate `auth.dump`. The usual place for it is right before the step that runs your migrations.
 
 ```yaml
 steps:
@@ -41,7 +41,7 @@ IMAGE=woodpecker-backupdrill:test test/e2e.sh
 woodpecker-cli exec --secrets-file secrets.yaml test/pipeline.yaml
 ```
 
-`test/e2e.sh` runs on a Docker network with no internet access. For PostgreSQL 15, 16, 17 and 18 it backs up a seeded table, checks which pg_dump ran, and restores the dump from the bucket onto a server of the same version. Then it checks that a wrong password fails the step without showing up in the log, and that a missing setting is refused.
+`test/e2e.sh` runs on a Docker network with no internet access. For PostgreSQL 15, 16, 17 and 18 it backs up a seeded table, checks which pg_dump ran and that the manifest records the table's grants to `anon`, `authenticated` and `service_role`, and restores the dump from the bucket onto a server of the same version. Then it checks the `auth` setting (`on` fails the step when the Auth users can't be backed up, `off` leaves them out, a `BACKUPDRILL_AUTH` set outside the settings is ignored), that a wrong password fails the step without showing up in the log, and that a missing setting is refused.
 
 For `woodpecker-cli exec`, `secrets.yaml` needs `postgres_password`, `minio_user`, `minio_password`, `mc_host` (`http://<minio_user>:<minio_password>@minio:9000`) and `database_url` (`postgresql://postgres:<postgres_password>@postgres:5432/postgres`). Keep that file out of the repository.
 

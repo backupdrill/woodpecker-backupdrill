@@ -1,13 +1,18 @@
 #!/bin/sh
 # End-to-end check of the image, run by hand before a release:
 #   1. for PostgreSQL 15 to 18: the plugin backs up a seeded table into a MinIO
-#      bucket with the matching pg_dump, and the dump restores onto a server of
-#      the same version (pg_restore runs from the image, as a user would);
-#   2. a wrong password fails the step without printing the password, and the
+#      bucket with the matching pg_dump, the manifest records the table's
+#      grants to anon, authenticated and service_role, and the dump restores
+#      onto a server of the same version (pg_restore runs from the image, as a
+#      user would);
+#   2. the auth setting: on fails the step when the Auth users can't be backed
+#      up, off leaves them out, and a BACKUPDRILL_AUTH set outside the settings
+#      changes nothing;
+#   3. a wrong password fails the step without printing the password, and the
 #      ping_url gets its start and fail pings;
-#   3. when the server version is unknown, the CLI dumps nothing even though
+#   4. when the server version is unknown, the CLI dumps nothing even though
 #      the database is reachable (the plugin never guesses a pg_dump);
-#   4. a missing setting is refused with its name.
+#   5. a missing setting is refused with its name.
 # Everything runs on a Docker network with no route out, so a run that tried to
 # download something would fail. Needs Docker. Removes the containers and the
 # network it creates; the image under test is left alone.
@@ -69,17 +74,44 @@ start_postgres() {
   docker run -d --name "$postgres" --network "$network" \
     -e POSTGRES_PASSWORD="$postgres_password" "postgres:$1-alpine" >/dev/null
   retry psql_in -h 127.0.0.1 -c "select 1"
+  # The Supabase API roles, each with different access to the table, so the
+  # manifest has to tell them apart. There is no auth schema: a plain Postgres
+  # has no Auth users to back up.
   psql_in -c "
     create table public.todos (id serial primary key, title text not null);
     insert into public.todos (title) select 'task ' || n from generate_series(1, 250) as n;
-    analyze public.todos;"
+    analyze public.todos;
+    create role anon nologin;
+    create role authenticated nologin;
+    create role service_role nologin;
+    grant select on public.todos to anon;
+    grant select, insert on public.todos to authenticated;"
+}
+
+# Fetches the manifest.json of the newest snapshot under a project name.
+fetch_manifest() {
+  key=$(mc ls --recursive "e2e/backups/backupdrill/$1/" | sed -n 's/.* \([^ ]*\/manifest\.json\)$/\1/p' | tail -n 1)
+  [ -n "$key" ] || fail "no manifest.json for $1"
+  mc cat "e2e/backups/backupdrill/$1/$key"
+}
+
+# Runs a check on a manifest given on stdin, with the image's Node.js. The
+# check is the body of a function of the parsed manifest that returns an error
+# message, or nothing when the manifest is as expected.
+check_manifest() {
+  docker run -i --rm --network none --entrypoint node "$image" -e "
+    const manifest = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+    const error = ((m) => { $1 })(manifest);
+    if (error) { console.error(error); process.exit(1); }
+  "
 }
 
 # Runs the plugin image the way the Woodpecker docker backend does: settings
 # arrive as PLUGIN_* variables. Values are passed by name so they stay out of argv.
+# Arguments are extra docker run options.
 run_plugin() {
-  docker run --rm --network "$network" \
-    -e PLUGIN_DATABASE_URL -e PLUGIN_PROJECT_NAME -e PLUGIN_S3_ENDPOINT -e PLUGIN_S3_REGION \
+  docker run --rm --network "$network" "$@" \
+    -e PLUGIN_DATABASE_URL -e PLUGIN_PROJECT_NAME -e PLUGIN_AUTH -e PLUGIN_S3_ENDPOINT -e PLUGIN_S3_REGION \
     -e PLUGIN_S3_BUCKET -e PLUGIN_S3_ACCESS_KEY_ID -e PLUGIN_S3_SECRET_ACCESS_KEY "$image"
 }
 
@@ -118,6 +150,17 @@ for version in $postgres_versions; do
   done
   dump_key=$(sed -n 's/.* \([^ ]*\/dump\.pgcustom\)$/\1/p' "$log_dir/bucket.txt")
 
+  # With the grants in the manifest, a restore gives each role the access it
+  # had here instead of Supabase's old defaults.
+  fetch_manifest "pg$version" | check_manifest '
+    const todos = (m.database.grants || []).find((g) => g.kind === "table" && g.schema === "public" && g.name === "todos");
+    if (!todos) return "the manifest has no grants for public.todos";
+    const got = JSON.stringify(["anon", "authenticated", "service_role"].map((role) => [...(todos.privileges[role] || [])].sort()));
+    const want = JSON.stringify([["SELECT"], ["INSERT", "SELECT"], []]);
+    if (got !== want) return "grants on public.todos: " + got + ", expected " + want;
+    if (m.auth?.status !== "skipped" || m.auth?.reason !== "no_auth_schema") return "auth: " + JSON.stringify(m.auth);
+  ' || fail "unexpected manifest for PostgreSQL $version"
+
   # Restore into a new database on the same server with the image's pg_restore
   # of the dump's major, in one transaction that stops at the first error, like
   # `backupdrill restore`. The dump creates schema public itself, so the target
@@ -132,10 +175,33 @@ for version in $postgres_versions; do
     fail "the PostgreSQL $version dump did not restore onto PostgreSQL $version"
   rows=$(psql_in -d restored -c "select count(*) from public.todos")
   [ "$rows" = 250 ] || fail "restored $rows rows instead of 250"
-  echo "ok: PostgreSQL $version backed up with pg_dump $expected_major and restored with all 250 rows"
+  echo "ok: PostgreSQL $version backed up with pg_dump $expected_major, grants recorded, restored with all 250 rows"
 done
 
-echo "== 2. wrong password, with ping_url"
+echo "== 2. auth setting"
+# The server has no auth schema, so the Auth users can't be backed up.
+status=0
+(export PLUGIN_PROJECT_NAME=auth-on PLUGIN_AUTH=on; run_plugin) >"$log_dir/auth-on.log" 2>&1 || status=$?
+cat "$log_dir/auth-on.log"
+[ "$status" -eq 3 ] || fail "auth: on should exit with 3 when the Auth users can't be backed up, got $status"
+# The database backup still completes.
+fetch_manifest auth-on | check_manifest '
+  if (m.auth?.status !== "failed") return "auth: " + JSON.stringify(m.auth);
+' || fail "auth: on should leave a database snapshot that says why Auth is missing"
+
+(export PLUGIN_PROJECT_NAME=auth-off PLUGIN_AUTH=off; run_plugin) >"$log_dir/auth-off.log" 2>&1 ||
+  fail "auth: off failed: $(cat "$log_dir/auth-off.log")"
+fetch_manifest auth-off | check_manifest '
+  if ("auth" in m) return "auth: off still wrote an auth section";
+' || fail "auth: off should leave the Auth users out"
+
+# Only the step's settings count: BACKUPDRILL_AUTH=on from the environment
+# would fail this backup if it reached the CLI.
+(export PLUGIN_PROJECT_NAME=auth-env; run_plugin -e BACKUPDRILL_AUTH=on) >"$log_dir/auth-env.log" 2>&1 ||
+  fail "BACKUPDRILL_AUTH from outside the settings reached the CLI: $(cat "$log_dir/auth-env.log")"
+echo "ok: auth on fails with 3 and keeps the database snapshot, off leaves Auth out, outside variables ignored"
+
+echo "== 3. wrong password, with ping_url"
 # A stand-in for Healthchecks that logs each request it gets.
 docker run -d --name "$pings" --network "$network" --entrypoint node "$image" -e "
   require('http').createServer((req, res) => { console.log(req.method, req.url); res.end('OK'); }).listen(8000);
@@ -161,7 +227,7 @@ grep -q "^POST /ping/start" "$log_dir/pings.log" || fail "no start ping"
 grep -q "^POST /ping/fail" "$log_dir/pings.log" || fail "no fail ping"
 echo "ok: failed without printing a secret, and pinged start and fail"
 
-echo "== 3. unknown server version"
+echo "== 4. unknown server version"
 # The entrypoint hands the CLI no-pg-dump when it can't read the version. Run
 # the CLI that way against a database it can reach: it has to stop before
 # writing anything to the bucket.
@@ -180,7 +246,7 @@ if [ -n "$(mc ls --recursive e2e/backups/backupdrill/unknown-version/ 2>/dev/nul
 fi
 echo "ok: nothing dumped without a picked pg_dump"
 
-echo "== 4. missing setting"
+echo "== 5. missing setting"
 # A subshell, so the emptied setting doesn't outlive the check.
 (export PLUGIN_DATABASE_URL=; run_plugin) >"$log_dir/missing.log" 2>&1 &&
   fail "a missing database_url should fail"
