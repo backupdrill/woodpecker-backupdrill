@@ -3,7 +3,7 @@
   "private": true,
   "description": "The backupdrill CLI version this image runs. package-lock.json pins every dependency.",
   "dependencies": {
-    "backupdrill": "2.7.1",
+    "backupdrill": "2.11.2",
     "pg": "8.23.1"
   }
 }

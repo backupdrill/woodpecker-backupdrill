@@ -25,11 +25,63 @@ for name in DATABASE_URL S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
   fi
 done
 
+trim() {
+  printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+# pg_dump reads each schema as a pattern (it folds A-Z to lower case, and
+# * ? . quotes and regular-expression characters mean something else), the CLI
+# looks the same strings up by exact name for the manifest's tables and grants,
+# and it only backs up the Auth users when every name is plain letters, digits
+# and underscores. Names made of lower-case letters, digits and underscores
+# mean the same thing to all three, so only those are accepted, and the CLI
+# gets exactly the list checked here. The message names the position, not the
+# value: settings can come from secrets.
+schemas=
+auth_in_schemas=
+position=0
+old_ifs=$IFS
+IFS=,
+# No pathname expansion: a * in the setting must reach the check as it is.
+set -f
+for schema in $(setting SCHEMAS); do
+  position=$((position + 1))
+  schema=$(trim "$schema")
+  case $schema in
+    '') continue ;;
+    [0-9]* | *[!a-z0-9_]*)
+      die "name $position in the schemas setting isn't a plain schema name; use lower-case letters, digits and underscores, as the schema is stored"
+      ;;
+    auth) auth_in_schemas=1 ;;
+  esac
+  schemas=${schemas:+$schemas,}$schema
+done
+set +f
+IFS=$old_ifs
+
+# The spellings the CLI accepts, turned into the one value it gets. Anything
+# else is refused here with a fixed message, so a mistyped value is never
+# printed or sent to ping_url.
+auth=
+case $(trim "$(setting AUTH)" | tr '[:upper:]' '[:lower:]') in
+  '') ;;
+  on | true | 1 | yes) auth=on ;;
+  off | false | 0 | no) auth=off ;;
+  *) die "the auth setting must be on or off" ;;
+esac
+
+# auth: on fails the backup when auth.dump can't be written. With auth in
+# schemas the CLI writes no auth.dump and doesn't check that the main dump has
+# the Auth tables, so the combination would pass without any Auth users.
+if [ "$auth" = on ] && [ -n "$auth_in_schemas" ]; then
+  die "auth: on can't be checked when schemas includes auth; remove auth from schemas so the Auth users go into auth.dump"
+fi
+
 # Settings are the only configuration. Values the agent or the pipeline set for
 # other steps (DATABASE_URL is a common one, and the CLI falls back to it) must
 # not leak into the backup, and pg_dump has to be the one shipped in this image.
-unset DATABASE_URL BACKUPDRILL_PG_DUMP
-for name in DATABASE_URL PROJECT_NAME SCHEMAS \
+unset DATABASE_URL BACKUPDRILL_PG_DUMP NO_PG_DUMP_REASON
+for name in DATABASE_URL PROJECT_NAME \
   S3_ENDPOINT S3_REGION S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY S3_PREFIX S3_FORCE_PATH_STYLE \
   SUPABASE_STORAGE_ENDPOINT SUPABASE_STORAGE_REGION SUPABASE_STORAGE_ACCESS_KEY_ID \
   SUPABASE_STORAGE_SECRET_ACCESS_KEY SUPABASE_STORAGE_BUCKETS PING_URL; do
@@ -40,6 +92,17 @@ for name in DATABASE_URL PROJECT_NAME SCHEMAS \
     unset "BACKUPDRILL_$name"
   fi
 done
+# The two settings the entrypoint checked go to the CLI as checked.
+if [ -n "$schemas" ]; then
+  export BACKUPDRILL_SCHEMAS="$schemas"
+else
+  unset BACKUPDRILL_SCHEMAS
+fi
+if [ -n "$auth" ]; then
+  export BACKUPDRILL_AUTH="$auth"
+else
+  unset BACKUPDRILL_AUTH
+fi
 
 echo "▶  backupdrill $("$cli" --version) backup"
 
@@ -51,20 +114,26 @@ echo "▶  backupdrill $("$cli" --version) backup"
 # CLI still runs, so the failure is reported the usual way (log and ping_url),
 # but with a pg_dump that refuses to run: the plugin never guesses. For a server
 # newer than every pg_dump here, the CLI gets the newest one and refuses with a
-# version error.
+# version error. Servers older than PostgreSQL 11 get the refusing pg_dump too:
+# the CLI reads the grants from pg_proc.prokind, which those servers don't have.
 server_major=$(node /opt/backupdrill/server-major.mjs) || server_major=
 case $server_major in
   '' | *[!0-9]*)
     export BACKUPDRILL_PG_DUMP=/opt/backupdrill/no-pg-dump
     ;;
   *)
-    for dir in /usr/libexec/postgresql[0-9]*; do
-      if [ "${dir#/usr/libexec/postgresql}" -ge "$server_major" ]; then
-        export BACKUPDRILL_PG_DUMP="$dir/pg_dump"
-        echo "PostgreSQL $server_major server, using $("$BACKUPDRILL_PG_DUMP" --version)"
-        break
-      fi
-    done
+    if [ "$server_major" -lt 11 ]; then
+      export NO_PG_DUMP_REASON="PostgreSQL $server_major is older than 11, which this plugin needs since 2.0.0; use ghcr.io/backupdrill/woodpecker-backupdrill:1 for it"
+      export BACKUPDRILL_PG_DUMP=/opt/backupdrill/no-pg-dump
+    else
+      for dir in /usr/libexec/postgresql[0-9]*; do
+        if [ "${dir#/usr/libexec/postgresql}" -ge "$server_major" ]; then
+          export BACKUPDRILL_PG_DUMP="$dir/pg_dump"
+          echo "PostgreSQL $server_major server, using $("$BACKUPDRILL_PG_DUMP" --version)"
+          break
+        fi
+      done
+    fi
     ;;
 esac
 
