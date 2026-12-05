@@ -29,15 +29,15 @@ trim() {
   printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
 }
 
-# pg_dump reads each schema as a pattern: it folds unquoted A-Z to lower case,
-# and * ? . double quotes and the regular-expression characters ( ) [ ] { } + |
-# ^ \ mean something else than themselves. The CLI looks the same strings up by
-# exact name to list the tables and grants in the manifest. A name with none of
-# those means the same thing to both, so anything else is refused rather than
-# leaving a manifest that doesn't describe the dump. The message names the
-# position, not the value: settings can come from secrets.
-newline='
-'
+# pg_dump reads each schema as a pattern (it folds A-Z to lower case, and
+# * ? . quotes and regular-expression characters mean something else), the CLI
+# looks the same strings up by exact name for the manifest's tables and grants,
+# and it only backs up the Auth users when every name is plain letters, digits
+# and underscores. Names made of lower-case letters, digits and underscores
+# mean the same thing to all three, so only those are accepted, and the CLI
+# gets exactly the list checked here. The message names the position, not the
+# value: settings can come from secrets.
+schemas=
 auth_in_schemas=
 position=0
 old_ifs=$IFS
@@ -49,15 +49,12 @@ for schema in $(setting SCHEMAS); do
   schema=$(trim "$schema")
   case $schema in
     '') continue ;;
-    *"$newline"*) bad_schema=1 ;;
-    *) bad_schema=$(printf '%s\n' "$schema" | grep -c '[][A-Z".*?(){}+|^\\[:cntrl:]]' || true) ;;
+    [0-9]* | *[!a-z0-9_]*)
+      die "name $position in the schemas setting isn't a plain schema name; use lower-case letters, digits and underscores, as the schema is stored"
+      ;;
+    auth) auth_in_schemas=1 ;;
   esac
-  if [ "$bad_schema" != 0 ]; then
-    die "name $position in the schemas setting would be read as a pattern by pg_dump; write schema names as they are stored, in lower case, without * ? . double quotes, brackets, parentheses, braces, + | ^ or backslashes"
-  fi
-  if [ "$schema" = auth ]; then
-    auth_in_schemas=1
-  fi
+  schemas=${schemas:+$schemas,}$schema
 done
 set +f
 IFS=$old_ifs
@@ -84,7 +81,7 @@ fi
 # other steps (DATABASE_URL is a common one, and the CLI falls back to it) must
 # not leak into the backup, and pg_dump has to be the one shipped in this image.
 unset DATABASE_URL BACKUPDRILL_PG_DUMP NO_PG_DUMP_REASON
-for name in DATABASE_URL PROJECT_NAME SCHEMAS \
+for name in DATABASE_URL PROJECT_NAME \
   S3_ENDPOINT S3_REGION S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY S3_PREFIX S3_FORCE_PATH_STYLE \
   SUPABASE_STORAGE_ENDPOINT SUPABASE_STORAGE_REGION SUPABASE_STORAGE_ACCESS_KEY_ID \
   SUPABASE_STORAGE_SECRET_ACCESS_KEY SUPABASE_STORAGE_BUCKETS PING_URL; do
@@ -95,6 +92,12 @@ for name in DATABASE_URL PROJECT_NAME SCHEMAS \
     unset "BACKUPDRILL_$name"
   fi
 done
+# The two settings the entrypoint checked go to the CLI as checked.
+if [ -n "$schemas" ]; then
+  export BACKUPDRILL_SCHEMAS="$schemas"
+else
+  unset BACKUPDRILL_SCHEMAS
+fi
 if [ -n "$auth" ]; then
   export BACKUPDRILL_AUTH="$auth"
 else

@@ -5,8 +5,9 @@
 #      grants to anon, authenticated and service_role, and the dump restores
 #      onto a server of the same version (pg_restore runs from the image, as a
 #      user would);
-#   2. Auth users: a database with Supabase-shaped auth tables gets an
-#      auth.dump with both tables and without the pending reset token; auth: off
+#   2. Auth users: a database with Supabase-shaped auth tables, backed up with
+#      two schemas, gets an auth.dump with both tables and without the pending
+#      reset token, and the manifest lists both schemas' tables; auth: off
 #      leaves it out; auth: on fails the step with 3 when there are no Auth
 #      tables but still writes the database snapshot; a BACKUPDRILL_AUTH set
 #      outside the settings changes nothing;
@@ -14,10 +15,10 @@
 #      ping_url gets its start and fail pings;
 #   4. when the server version is unknown, the CLI dumps nothing even though
 #      the database is reachable (the plugin never guesses a pg_dump);
-#   5. a literal schema name with $ in it is backed up and listed; a missing
-#      setting, a schema name pg_dump would read as a pattern, an auth value
-#      the CLI doesn't know, and auth: on together with auth in schemas are
-#      refused without printing the values;
+#   5. a missing setting, schema names that aren't plain lower-case names
+#      (upper case, a pattern, $, a no-break space), an auth value the CLI
+#      doesn't know, and auth: on together with auth in schemas are refused
+#      without printing the values;
 #   6. a server older than PostgreSQL 11 gets nothing dumped and a message that
 #      says why.
 # Everything runs on a Docker network with no route out, so a run that tried to
@@ -215,12 +216,17 @@ psql_in -d withauth -c "
   insert into auth.identities (user_id, provider, provider_id) values
     ('11111111-1111-1111-1111-111111111111', 'email', '11111111-1111-1111-1111-111111111111'),
     ('22222222-2222-2222-2222-222222222222', 'github', '2000002');
-  create table public.notes (id int primary key);"
+  create table public.notes (id int primary key);
+  create schema app_data;
+  create table app_data.events (id int primary key);"
 withauth_url="postgresql://postgres:$postgres_password@$postgres:5432/withauth"
 
-(export PLUGIN_DATABASE_URL="$withauth_url" PLUGIN_PROJECT_NAME=auth-default; run_plugin) \
-  >"$log_dir/auth-default.log" 2>&1 || fail "backup with Auth users failed: $(cat "$log_dir/auth-default.log")"
+# Spaces around the names, as people write lists; the CLI gets them trimmed.
+(export PLUGIN_DATABASE_URL="$withauth_url" PLUGIN_PROJECT_NAME=auth-default PLUGIN_SCHEMAS=' public , app_data '
+  run_plugin) >"$log_dir/auth-default.log" 2>&1 || fail "backup with Auth users failed: $(cat "$log_dir/auth-default.log")"
 fetch_manifest auth-default | check_manifest '
+  const tables = m.database.tables.map((t) => t.schema + "." + t.name).sort().join(",");
+  if (tables !== "app_data.events,public.notes") return "tables: " + tables;
   if (m.auth?.status !== "included") return "auth: " + JSON.stringify(m.auth);
   if (m.auth.rows?.users !== 2 || m.auth.rows?.identities !== 2) return "auth rows: " + JSON.stringify(m.auth.rows);
 ' || fail "the Auth users should be in the snapshot"
@@ -307,16 +313,7 @@ if [ -n "$(mc ls --recursive e2e/backups/backupdrill/unknown-version/ 2>/dev/nul
 fi
 echo "ok: nothing dumped without a picked pg_dump"
 
-echo "== 5. settings"
-# pg_dump matches $ literally, so this name means the same to pg_dump and to
-# the manifest.
-psql_in -c 'create schema "sales$eu"; create table "sales$eu".orders (id int); insert into "sales$eu".orders values (1);'
-(export PLUGIN_PROJECT_NAME=dollar PLUGIN_SCHEMAS='public, sales$eu'; run_plugin) >"$log_dir/dollar.log" 2>&1 ||
-  fail "a schema name with \$ should be accepted: $(cat "$log_dir/dollar.log")"
-fetch_manifest dollar | check_manifest '
-  if (!m.database.tables.some((t) => t.schema === "sales$eu" && t.name === "orders")) return "sales$eu.orders is not in the manifest";
-' || fail "the manifest should list sales\$eu.orders"
-
+echo "== 5. settings refused"
 # Subshells, so the changed settings don't outlive the checks.
 (export PLUGIN_DATABASE_URL=; run_plugin) >"$log_dir/missing.log" 2>&1 &&
   fail "a missing database_url should fail"
@@ -326,12 +323,18 @@ grep -q "database_url setting is required" "$log_dir/missing.log" ||
 # pg_dump would dump public for PUBLIC, while the manifest would list no tables.
 (export PLUGIN_PROJECT_NAME=upper PLUGIN_SCHEMAS=PUBLIC; run_plugin) >"$log_dir/upper.log" 2>&1 &&
   fail "an upper-case schema name should be refused"
-grep -q "name 1 in the schemas setting would be read as a pattern" "$log_dir/upper.log" ||
+grep -q "name 1 in the schemas setting isn't a plain schema name" "$log_dir/upper.log" ||
   fail "unclear message: $(cat "$log_dir/upper.log")"
 if grep -q PUBLIC "$log_dir/upper.log"; then fail "the rejected schema name was printed"; fi
-(export PLUGIN_PROJECT_NAME=wildcard PLUGIN_SCHEMAS='public, app*'; run_plugin) >"$log_dir/wildcard.log" 2>&1 &&
-  fail "a schema pattern should be refused"
-grep -q "name 2 in the schemas setting" "$log_dir/wildcard.log" || fail "unclear message: $(cat "$log_dir/wildcard.log")"
+# A pattern; a $, which pg_dump takes literally but the CLI's Auth backup
+# doesn't count as a plain name; and auth followed by a no-break space, which
+# the CLI's own trimming would turn into auth.
+for value in 'public, app*' 'public, sales$eu' "public, auth$(printf '\302\240')"; do
+  (export PLUGIN_PROJECT_NAME=not-plain PLUGIN_SCHEMAS="$value" PLUGIN_AUTH=on; run_plugin) \
+    >"$log_dir/not-plain.log" 2>&1 && fail "schema name 2 of '$value' should be refused"
+  grep -q "name 2 in the schemas setting isn't a plain schema name" "$log_dir/not-plain.log" ||
+    fail "unclear message: $(cat "$log_dir/not-plain.log")"
+done
 
 (export PLUGIN_PROJECT_NAME=auth-in-schemas PLUGIN_SCHEMAS='public, auth' PLUGIN_AUTH=on; run_plugin) \
   >"$log_dir/auth-schemas.log" 2>&1 && fail "auth: on with auth in schemas should be refused"
@@ -347,12 +350,12 @@ for value in maybe-a-secret "$(printf '\302\240on\302\240')"; do
     fail "unclear message: $(cat "$log_dir/auth-value.log")"
   if grep -qF "$value" "$log_dir/auth-value.log"; then fail "the auth value was printed"; fi
 done
-for project in upper wildcard auth-in-schemas auth-value; do
+for project in upper not-plain auth-in-schemas auth-value; do
   if [ -n "$(mc ls --recursive "e2e/backups/backupdrill/$project/" 2>/dev/null)" ]; then
     fail "something was written to the bucket for $project"
   fi
 done
-echo "ok: sales\$eu backed up; missing database_url, PUBLIC, app*, unknown auth values and auth: on with auth in schemas refused"
+echo "ok: missing database_url, PUBLIC, app*, sales\$eu, auth with a no-break space, unknown auth values and auth: on with auth in schemas refused"
 
 echo "== 6. PostgreSQL $old_postgres_version"
 start_postgres "$old_postgres_version"
