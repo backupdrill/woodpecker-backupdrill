@@ -5,7 +5,7 @@ A [Woodpecker CI](https://woodpecker-ci.org) plugin that dumps a Supabase or Pos
 ```yaml
 steps:
   - name: backup-database
-    image: ghcr.io/backupdrill/woodpecker-backupdrill:1
+    image: ghcr.io/backupdrill/woodpecker-backupdrill:2
     settings:
       database_url:
         from_secret: database_url
@@ -41,7 +41,7 @@ IMAGE=woodpecker-backupdrill:test test/e2e.sh
 woodpecker-cli exec --secrets-file secrets.yaml test/pipeline.yaml
 ```
 
-`test/e2e.sh` runs on a Docker network with no internet access. For PostgreSQL 15, 16, 17 and 18 it backs up a seeded table, checks which pg_dump ran and that the manifest records the table's grants to `anon`, `authenticated` and `service_role`, and restores the dump from the bucket onto a server of the same version. Then it backs up Supabase-shaped Auth tables and checks that `auth.dump` has both of them without the pending password-reset token, that `auth: off` leaves them out, that `auth: on` fails the step with code 3 when there are no Auth tables, and that a `BACKUPDRILL_AUTH` set outside the settings is ignored. After that it checks that a wrong password fails the step without showing up in the log; that a missing setting, an upper-case or pattern schema name, and `auth: on` with `auth` in `schemas` are refused; and that a PostgreSQL 10 server gets nothing dumped.
+`test/e2e.sh` runs on a Docker network with no internet access. For PostgreSQL 15, 16, 17 and 18 it backs up a seeded table, checks which pg_dump ran and that the manifest records the table's grants to `anon`, `authenticated` and `service_role`, and restores the dump from the bucket onto a server of the same version. Then it backs up Supabase-shaped Auth tables and checks that `auth.dump` has both of them without the pending password-reset token, that `auth: off` leaves them out, that `auth: on` fails the step with code 3 when there are no Auth tables, and that a `BACKUPDRILL_AUTH` set outside the settings is ignored. After that it checks that a wrong password fails the step without showing up in the log; that a schema name with `$` is backed up and listed; that a missing setting, an upper-case or pattern schema name, an unknown `auth` value and `auth: on` with `auth` in `schemas` are refused without printing the values; and that a PostgreSQL 10 server gets nothing dumped.
 
 For `woodpecker-cli exec`, `secrets.yaml` needs `postgres_password`, `minio_user`, `minio_password`, `mc_host` (`http://<minio_user>:<minio_password>@minio:9000`) and `database_url` (`postgresql://postgres:<postgres_password>@postgres:5432/postgres`). Keep that file out of the repository.
 
@@ -54,7 +54,7 @@ docker run --rm -v "$PWD:/w" -w /w node:24-alpine3.24 \
   npm install --package-lock-only --ignore-scripts --save-exact backupdrill@<version>
 ```
 
-Push a tag such as `v1.0.1`. The release workflow builds the image for linux/amd64 and linux/arm64 and pushes it to `ghcr.io/backupdrill/woodpecker-backupdrill` as `1.0.1`, `1` and `latest`.
+Push a tag such as `v2.0.1`. The release workflow builds the image for linux/amd64 and linux/arm64 and pushes it to `ghcr.io/backupdrill/woodpecker-backupdrill` as `2.0.1`, `2` and `latest`. A change that breaks existing pipelines (a refused setting value, a dropped PostgreSQL version, new data in the bucket by default) needs a new major version, so `:2` users don't get it unasked.
 
 ## License
 

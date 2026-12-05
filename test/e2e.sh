@@ -14,8 +14,10 @@
 #      ping_url gets its start and fail pings;
 #   4. when the server version is unknown, the CLI dumps nothing even though
 #      the database is reachable (the plugin never guesses a pg_dump);
-#   5. a missing setting, a schema name pg_dump would read differently from the
-#      CLI, and auth: on together with auth in schemas are refused;
+#   5. a literal schema name with $ in it is backed up and listed; a missing
+#      setting, a schema name pg_dump would read as a pattern, an auth value
+#      the CLI doesn't know, and auth: on together with auth in schemas are
+#      refused without printing the values;
 #   6. a server older than PostgreSQL 11 gets nothing dumped and a message that
 #      says why.
 # Everything runs on a Docker network with no route out, so a run that tried to
@@ -227,7 +229,12 @@ auth_key=$(mc ls --recursive e2e/backups/backupdrill/auth-default/ | sed -n 's/.
 mc cat "e2e/backups/backupdrill/auth-default/$auth_key" |
   docker run -i --rm --network none --entrypoint "/usr/libexec/postgresql$expected_major/pg_restore" "$image" \
     --data-only --file=- >"$log_dir/auth.sql" || fail "auth.dump doesn't read back"
-grep -q "reset@example.test" "$log_dir/auth.sql" || fail "auth.dump has no users"
+# Data rows between each COPY line and its closing \.
+copy_rows() {
+  awk -v table="$1" '$1 == "COPY" && $2 == table { on = 1; next } on && $0 == "\\." { exit } on { n++ } END { print n + 0 }' "$log_dir/auth.sql"
+}
+[ "$(copy_rows auth.users)" = 2 ] || fail "auth.dump has $(copy_rows auth.users) users instead of 2"
+[ "$(copy_rows auth.identities)" = 2 ] || fail "auth.dump has $(copy_rows auth.identities) identities instead of 2"
 if grep -q "pending-reset-token" "$log_dir/auth.sql"; then fail "a pending reset token was uploaded"; fi
 
 (export PLUGIN_DATABASE_URL="$withauth_url" PLUGIN_PROJECT_NAME=auth-off PLUGIN_AUTH=off; run_plugin) \
@@ -300,7 +307,16 @@ if [ -n "$(mc ls --recursive e2e/backups/backupdrill/unknown-version/ 2>/dev/nul
 fi
 echo "ok: nothing dumped without a picked pg_dump"
 
-echo "== 5. settings refused"
+echo "== 5. settings"
+# pg_dump matches $ literally, so this name means the same to pg_dump and to
+# the manifest.
+psql_in -c 'create schema "sales$eu"; create table "sales$eu".orders (id int); insert into "sales$eu".orders values (1);'
+(export PLUGIN_PROJECT_NAME=dollar PLUGIN_SCHEMAS='public, sales$eu'; run_plugin) >"$log_dir/dollar.log" 2>&1 ||
+  fail "a schema name with \$ should be accepted: $(cat "$log_dir/dollar.log")"
+fetch_manifest dollar | check_manifest '
+  if (!m.database.tables.some((t) => t.schema === "sales$eu" && t.name === "orders")) return "sales$eu.orders is not in the manifest";
+' || fail "the manifest should list sales\$eu.orders"
+
 # Subshells, so the changed settings don't outlive the checks.
 (export PLUGIN_DATABASE_URL=; run_plugin) >"$log_dir/missing.log" 2>&1 &&
   fail "a missing database_url should fail"
@@ -310,21 +326,33 @@ grep -q "database_url setting is required" "$log_dir/missing.log" ||
 # pg_dump would dump public for PUBLIC, while the manifest would list no tables.
 (export PLUGIN_PROJECT_NAME=upper PLUGIN_SCHEMAS=PUBLIC; run_plugin) >"$log_dir/upper.log" 2>&1 &&
   fail "an upper-case schema name should be refused"
-grep -q 'not "PUBLIC"' "$log_dir/upper.log" || fail "unclear message: $(cat "$log_dir/upper.log")"
-(export PLUGIN_PROJECT_NAME=wildcard PLUGIN_SCHEMAS='public, *'; run_plugin) >"$log_dir/wildcard.log" 2>&1 &&
+grep -q "name 1 in the schemas setting would be read as a pattern" "$log_dir/upper.log" ||
+  fail "unclear message: $(cat "$log_dir/upper.log")"
+if grep -q PUBLIC "$log_dir/upper.log"; then fail "the rejected schema name was printed"; fi
+(export PLUGIN_PROJECT_NAME=wildcard PLUGIN_SCHEMAS='public, app*'; run_plugin) >"$log_dir/wildcard.log" 2>&1 &&
   fail "a schema pattern should be refused"
-grep -q 'not "\*"' "$log_dir/wildcard.log" || fail "unclear message: $(cat "$log_dir/wildcard.log")"
+grep -q "name 2 in the schemas setting" "$log_dir/wildcard.log" || fail "unclear message: $(cat "$log_dir/wildcard.log")"
 
 (export PLUGIN_PROJECT_NAME=auth-in-schemas PLUGIN_SCHEMAS='public, auth' PLUGIN_AUTH=on; run_plugin) \
   >"$log_dir/auth-schemas.log" 2>&1 && fail "auth: on with auth in schemas should be refused"
 grep -q "remove auth from schemas" "$log_dir/auth-schemas.log" ||
   fail "unclear message: $(cat "$log_dir/auth-schemas.log")"
-for project in upper wildcard auth-in-schemas; do
+
+# An unknown value, and on wrapped in no-break spaces (which a JavaScript trim
+# would strip, but not the shell's), are both refused without being printed.
+for value in maybe-a-secret "$(printf '\302\240on\302\240')"; do
+  (export PLUGIN_PROJECT_NAME=auth-value PLUGIN_SCHEMAS='public, auth' PLUGIN_AUTH="$value"; run_plugin) \
+    >"$log_dir/auth-value.log" 2>&1 && fail "an unknown auth value should be refused"
+  grep -q "the auth setting must be on or off" "$log_dir/auth-value.log" ||
+    fail "unclear message: $(cat "$log_dir/auth-value.log")"
+  if grep -qF "$value" "$log_dir/auth-value.log"; then fail "the auth value was printed"; fi
+done
+for project in upper wildcard auth-in-schemas auth-value; do
   if [ -n "$(mc ls --recursive "e2e/backups/backupdrill/$project/" 2>/dev/null)" ]; then
     fail "something was written to the bucket for $project"
   fi
 done
-echo "ok: missing database_url, PUBLIC, a * pattern, and auth: on with auth in schemas refused"
+echo "ok: sales\$eu backed up; missing database_url, PUBLIC, app*, unknown auth values and auth: on with auth in schemas refused"
 
 echo "== 6. PostgreSQL $old_postgres_version"
 start_postgres "$old_postgres_version"
